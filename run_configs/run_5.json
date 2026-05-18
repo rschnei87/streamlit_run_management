@@ -1,0 +1,10 @@
+[
+  {
+    "config": {
+      "batch_size": 100,
+      "customer_id": "acme-001",
+      "dry_run": true
+    },
+    "script_name": "process_1.py"
+  }
+]
