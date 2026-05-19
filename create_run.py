@@ -107,15 +107,15 @@ with right:
             delete_step(delete_id)
             st.rerun()
 
-submitted = st.button("▶ Start Run", type="primary", width="stretch")
+submitted = st.button("▶ Queue Run", type="primary", width="stretch")
 
 if submitted:
     try:
         run = start_run(submitted_steps)
     except Exception as exc:
-        st.error(f"Could not start run through {API_BASE_URL}: {exc}")
+        st.error(f"Could not queue run through {API_BASE_URL}: {exc}")
     else:
-        st.success(f"Started run #{run['id']} with {len(run['steps'])} steps.")
+        st.success(f"Queued run #{run['id']} with {len(run['steps'])} steps.")
         st.write(
             {
                 "id": run["id"],

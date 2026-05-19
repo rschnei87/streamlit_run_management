@@ -1,5 +1,0 @@
-{
-  "lookback_days": 2,
-  "notification_email": "ops@example.com",
-  "source_table": "events"
-}

@@ -12,8 +12,8 @@ except Exception as exc:
     st.error(f"FastAPI is not reachable at {API_BASE_URL}: {exc}")
     st.stop()
 
-running_count = sum(1 for run in runs if run["status"] == "running")
-auto_refresh = st.toggle("Auto-refresh while runs are active", value=running_count > 0)
+active_count = sum(1 for run in runs if run["status"] in {"queued", "running"})
+auto_refresh = st.toggle("Auto-refresh while runs are active", value=active_count > 0)
 
 if st.button("Refresh Runs"):
     st.rerun()
@@ -29,7 +29,10 @@ summary_rows = [
         "steps": len(run["steps"]),
         "status": run["status"],
         "pid": run["pid"],
-        "return_code": run["return_code"],
+        "created_at": run["created_at"],
+        "exit_code": run["exit_code"],
+        "stdout_path": run["stdout_path"],
+        "stderr_path": run["stderr_path"],
         "started_at": run["started_at"],
         "finished_at": run["finished_at"],
     }
@@ -48,8 +51,8 @@ col1, col2 = st.columns([1, 4])
 with col1:
     st.metric("Status", selected_run["status"])
 with col2:
-    if selected_run["status"] == "running":
-        if st.button("Terminate Run"):
+    if selected_run["status"] in {"queued", "running"}:
+        if st.button("Cancel Run"):
             terminate_run(selected_run["id"])
             st.rerun()
 
@@ -66,8 +69,11 @@ if selected_run["steps"]:
             st.write(
                 {
                     "pid": step["pid"],
-                    "return_code": step["return_code"],
+                    "exit_code": step["exit_code"],
                     "command": step["command"],
+                    "stdout_path": step["stdout_path"],
+                    "stderr_path": step["stderr_path"],
+                    "error_message": step["error_message"],
                     "started_at": step["started_at"],
                     "finished_at": step["finished_at"],
                 }
@@ -78,6 +84,6 @@ else:
     st.subheader("Output")
     st.code(selected_run["output"] or "No output captured yet.", language="text")
 
-if auto_refresh and running_count > 0:
+if auto_refresh and active_count > 0:
     time.sleep(2)
     st.rerun()

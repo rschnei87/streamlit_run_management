@@ -1,5 +1,0 @@
-{
-  "batch_size": 100,
-  "customer_id": "acme-001",
-  "dry_run": true
-}

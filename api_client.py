@@ -16,6 +16,9 @@ def start_run(steps: list[dict]) -> dict:
         json={"steps": steps},
         timeout=10,
     )
+    if response.status_code == 429:
+        detail = response.json().get("detail", "Queue is full.")
+        raise RuntimeError(detail)
     response.raise_for_status()
     return response.json()
 

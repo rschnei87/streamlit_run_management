@@ -11,15 +11,17 @@ except Exception as exc:
     st.error(f"FastAPI is not reachable at {API_BASE_URL}: {exc}")
     st.stop()
 
+queued_count = sum(1 for run in runs if run["status"] == "queued")
 running_count = sum(1 for run in runs if run["status"] == "running")
-completed_count = sum(1 for run in runs if run["status"] == "completed")
+succeeded_count = sum(1 for run in runs if run["status"] == "succeeded")
 failed_count = sum(1 for run in runs if run["status"] == "failed")
 
-col1, col2, col3, col4 = st.columns(4)
+col1, col2, col3, col4, col5 = st.columns(5)
 col1.metric("Total Runs", len(runs))
-col2.metric("Running", running_count)
-col3.metric("Completed", completed_count)
-col4.metric("Failed", failed_count)
+col2.metric("Queued", queued_count)
+col3.metric("Running", running_count)
+col4.metric("Succeeded", succeeded_count)
+col5.metric("Failed", failed_count)
 
 if runs:
     latest = runs[0]

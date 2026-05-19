@@ -4,7 +4,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +19,10 @@ APP_DIR = Path(__file__).resolve().parent
 DB_PATH = APP_DIR / "runs.db"
 OUTPUT_DIR = APP_DIR / "run_outputs"
 CONFIG_DIR = APP_DIR / "run_configs"
+MAX_QUEUE_SIZE = int(os.getenv("MAX_QUEUE_SIZE", "25"))
+# Keep a single bad or hung script from blocking the SQLite-backed queue forever.
+JOB_TIMEOUT_SECONDS = int(os.getenv("JOB_TIMEOUT_SECONDS", "3600"))
+WORKER_POLL_SECONDS = float(os.getenv("WORKER_POLL_SECONDS", "2"))
 
 app = FastAPI(title="Run Manager API")
 
@@ -63,8 +67,11 @@ def init_db() -> None:
                 status TEXT NOT NULL,
                 return_code INTEGER,
                 output_path TEXT NOT NULL,
+                stdout_path TEXT,
+                stderr_path TEXT,
                 config_path TEXT,
                 config_json TEXT,
+                error_message TEXT,
                 created_at TEXT NOT NULL,
                 started_at TEXT,
                 finished_at TEXT,
@@ -80,6 +87,12 @@ def init_db() -> None:
             conn.execute("ALTER TABLE runs ADD COLUMN config_path TEXT")
         if "config_json" not in columns:
             conn.execute("ALTER TABLE runs ADD COLUMN config_json TEXT")
+        if "stdout_path" not in columns:
+            conn.execute("ALTER TABLE runs ADD COLUMN stdout_path TEXT")
+        if "stderr_path" not in columns:
+            conn.execute("ALTER TABLE runs ADD COLUMN stderr_path TEXT")
+        if "error_message" not in columns:
+            conn.execute("ALTER TABLE runs ADD COLUMN error_message TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS run_steps (
@@ -92,8 +105,11 @@ def init_db() -> None:
                 status TEXT NOT NULL,
                 return_code INTEGER,
                 output_path TEXT NOT NULL,
+                stdout_path TEXT,
+                stderr_path TEXT,
                 config_path TEXT NOT NULL,
                 config_json TEXT NOT NULL,
+                error_message TEXT,
                 created_at TEXT NOT NULL,
                 started_at TEXT,
                 finished_at TEXT,
@@ -102,15 +118,47 @@ def init_db() -> None:
             )
             """
         )
+        step_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(run_steps)").fetchall()
+        }
+        if "stdout_path" not in step_columns:
+            conn.execute("ALTER TABLE run_steps ADD COLUMN stdout_path TEXT")
+        if "stderr_path" not in step_columns:
+            conn.execute("ALTER TABLE run_steps ADD COLUMN stderr_path TEXT")
+        if "error_message" not in step_columns:
+            conn.execute("ALTER TABLE run_steps ADD COLUMN error_message TEXT")
+        conn.execute("UPDATE runs SET status = 'succeeded' WHERE status = 'completed'")
+        conn.execute("UPDATE runs SET status = 'cancelled' WHERE status = 'terminated'")
+        conn.execute("UPDATE run_steps SET status = 'succeeded' WHERE status = 'completed'")
+        conn.execute("UPDATE run_steps SET status = 'cancelled' WHERE status = 'terminated'")
+        conn.execute("UPDATE run_steps SET status = 'queued' WHERE status = 'pending'")
+
+
+def build_step_command(script_name: str, config_path: str | Path) -> list[str]:
+    return [sys.executable, script_name, "--config", str(config_path)]
+
+
+def format_command(command: list[str]) -> str:
+    return " ".join(command)
+
+
+def read_log(path_value: str | None) -> str:
+    if not path_value:
+        return ""
+    path = Path(path_value)
+    if path.exists():
+        return path.read_text(errors="replace")
+    return ""
 
 
 def rows_to_steps(rows: list[sqlite3.Row]) -> list[dict]:
     steps = []
     for row in rows:
-        output_path = Path(row["output_path"])
-        output = ""
-        if output_path.exists():
-            output = output_path.read_text(errors="replace")
+        output = read_log(row["stdout_path"] or row["output_path"])
+        stderr = read_log(row["stderr_path"])
+        if stderr:
+            output = f"{output}\n--- stderr ---\n{stderr}" if output else stderr
         steps.append(
             {
                 "id": row["id"],
@@ -121,7 +169,11 @@ def rows_to_steps(rows: list[sqlite3.Row]) -> list[dict]:
                 "pid": row["pid"],
                 "status": row["status"],
                 "return_code": row["return_code"],
+                "exit_code": row["return_code"],
                 "output": output,
+                "stdout_path": row["stdout_path"] or row["output_path"],
+                "stderr_path": row["stderr_path"],
+                "error_message": row["error_message"],
                 "config": json.loads(row["config_json"] or "{}"),
                 "config_path": row["config_path"],
                 "created_at": row["created_at"],
@@ -134,10 +186,10 @@ def rows_to_steps(rows: list[sqlite3.Row]) -> list[dict]:
 
 
 def row_to_run(row: sqlite3.Row) -> dict:
-    output_path = Path(row["output_path"])
-    output = ""
-    if output_path.exists():
-        output = output_path.read_text(errors="replace")
+    output = read_log(row["stdout_path"] or row["output_path"])
+    stderr = read_log(row["stderr_path"])
+    if stderr:
+        output = f"{output}\n--- stderr ---\n{stderr}" if output else stderr
 
     with db_connection() as conn:
         step_rows = conn.execute(
@@ -159,7 +211,11 @@ def row_to_run(row: sqlite3.Row) -> dict:
         "pid": row["pid"],
         "status": row["status"],
         "return_code": row["return_code"],
+        "exit_code": row["return_code"],
         "output": output,
+        "stdout_path": row["stdout_path"] or row["output_path"],
+        "stderr_path": row["stderr_path"],
+        "error_message": row["error_message"],
         "config": json.loads(row["config_json"] or "{}"),
         "config_path": row["config_path"],
         "steps": steps,
@@ -170,17 +226,17 @@ def row_to_run(row: sqlite3.Row) -> dict:
     }
 
 
-def update_run_complete(run_id: int, return_code: int) -> None:
-    status = "completed" if return_code == 0 else "failed"
+def update_run_complete(run_id: int, return_code: int, error_message: str | None = None) -> None:
+    status = "succeeded" if return_code == 0 else "failed"
     now = utc_now()
     with db_connection() as conn:
         conn.execute(
             """
             UPDATE runs
-            SET status = ?, return_code = ?, finished_at = ?, updated_at = ?
+            SET status = ?, return_code = ?, finished_at = ?, updated_at = ?, error_message = ?
             WHERE id = ?
             """,
-            (status, return_code, now, now, run_id),
+            (status, return_code, now, now, error_message, run_id),
         )
 
 
@@ -191,6 +247,7 @@ def update_step(
     return_code: int | None = None,
     started_at: str | None = None,
     finished_at: str | None = None,
+    error_message: str | None = None,
 ) -> None:
     with db_connection() as conn:
         current = conn.execute(
@@ -200,7 +257,8 @@ def update_step(
         conn.execute(
             """
             UPDATE run_steps
-            SET status = ?, pid = ?, return_code = ?, started_at = ?, finished_at = ?, updated_at = ?
+            SET status = ?, pid = ?, return_code = ?, started_at = ?, finished_at = ?,
+                error_message = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -209,6 +267,7 @@ def update_step(
                 return_code if return_code is not None else current["return_code"],
                 started_at if started_at is not None else current["started_at"],
                 finished_at if finished_at is not None else current["finished_at"],
+                error_message if error_message is not None else current["error_message"],
                 utc_now(),
                 step_id,
             ),
@@ -223,15 +282,21 @@ def execute_run_steps(run_id: int) -> None:
         ).fetchall()
 
     final_return_code = 0
+    final_error_message = None
     for step in steps:
         started_at = utc_now()
-        output_file = Path(step["output_path"]).open("w")
+        stdout_path = Path(step["stdout_path"] or step["output_path"])
+        stderr_path = Path(step["stderr_path"] or f"{stdout_path}.err")
+        stdout_path.parent.mkdir(exist_ok=True)
+        stderr_path.parent.mkdir(exist_ok=True)
+        stdout_file = stdout_path.open("w")
+        stderr_file = stderr_path.open("w")
         try:
             process = subprocess.Popen(
-                [sys.executable, step["script_name"], "--config", step["config_path"]],
+                build_step_command(step["script_name"], step["config_path"]),
                 cwd=APP_DIR,
-                stdout=output_file,
-                stderr=subprocess.STDOUT,
+                stdout=stdout_file,
+                stderr=stderr_file,
                 text=True,
                 start_new_session=True,
             )
@@ -241,25 +306,60 @@ def execute_run_steps(run_id: int) -> None:
                     "UPDATE runs SET pid = ?, updated_at = ? WHERE id = ?",
                     (process.pid, started_at, run_id),
                 )
-            return_code = process.wait()
-        except OSError:
+            try:
+                return_code = process.wait(timeout=JOB_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGTERM)
+                return_code = 124
+                final_error_message = f"Timed out after {JOB_TIMEOUT_SECONDS} seconds"
+        except OSError as exc:
             return_code = 1
+            final_error_message = str(exc)
         finally:
-            output_file.close()
+            stdout_file.close()
+            stderr_file.close()
+
+        if get_run_status(run_id) == "cancelled":
+            return
 
         finished_at = utc_now()
-        step_status = "completed" if return_code == 0 else "failed"
+        step_status = "succeeded" if return_code == 0 else "failed"
         update_step(
             step["id"],
             step_status,
             return_code=return_code,
             finished_at=finished_at,
+            error_message=final_error_message,
         )
         if return_code != 0:
             final_return_code = return_code
             break
 
-    update_run_complete(run_id, final_return_code)
+    if get_run_status(run_id) == "cancelled":
+        return
+    update_run_complete(run_id, final_return_code, final_error_message)
+
+
+def fail_run_before_start(run_id: int, message: str) -> None:
+    now = utc_now()
+    with db_connection() as conn:
+        conn.execute(
+            """
+            UPDATE runs
+            SET status = 'failed', return_code = 1, error_message = ?, finished_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (message, now, now, run_id),
+        )
+
+
+def get_run_status(run_id: int) -> str | None:
+    with db_connection() as conn:
+        row = conn.execute(
+            "SELECT status FROM runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+    return row["status"] if row is not None else None
 
 
 def is_process_alive(pid: int) -> bool:
@@ -287,7 +387,7 @@ def refresh_running_runs() -> None:
                 """
                 SELECT COUNT(*) AS count
                 FROM run_steps
-                WHERE run_id = ? AND status IN ('pending', 'running')
+                WHERE run_id = ? AND status IN ('queued', 'running')
                 """,
                 (row["id"],),
             ).fetchone()["count"]
@@ -297,11 +397,78 @@ def refresh_running_runs() -> None:
                 conn.execute(
                     """
                     UPDATE runs
-                    SET status = 'completed', finished_at = ?, updated_at = ?
+                    SET status = 'failed', error_message = 'Worker process exited before finalizing run', finished_at = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (now, now, row["id"]),
                 )
+
+
+def queued_run_count(conn: sqlite3.Connection) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) AS count FROM runs WHERE status = 'queued'"
+    ).fetchone()["count"]
+
+
+def claim_next_run() -> sqlite3.Row | None:
+    init_db()
+    conn = sqlite3.connect(DB_PATH, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """
+            SELECT * FROM runs
+            WHERE status = 'queued'
+            ORDER BY created_at ASC, id ASC
+            LIMIT 1
+            """
+        ).fetchone()
+        if row is None:
+            conn.execute("COMMIT")
+            return None
+        now = utc_now()
+        conn.execute(
+            """
+            UPDATE runs
+            SET status = 'running', started_at = ?, updated_at = ?
+            WHERE id = ? AND status = 'queued'
+            """,
+            (now, now, row["id"]),
+        )
+        conn.execute(
+            """
+            UPDATE run_steps
+            SET status = 'queued', updated_at = ?
+            WHERE run_id = ? AND status = 'queued'
+            """,
+            (now, row["id"]),
+        )
+        claimed = conn.execute("SELECT * FROM runs WHERE id = ?", (row["id"],)).fetchone()
+        conn.execute("COMMIT")
+        return claimed
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def run_worker_forever() -> None:
+    init_db()
+    while True:
+        try:
+            run = claim_next_run()
+            if run is None:
+                time.sleep(WORKER_POLL_SECONDS)
+                continue
+            try:
+                execute_run_steps(run["id"])
+            except Exception as exc:
+                fail_run_before_start(run["id"], str(exc))
+        except Exception as exc:
+            print(f"Worker error: {exc}", flush=True)
+            time.sleep(WORKER_POLL_SECONDS)
 
 
 @app.on_event("startup")
@@ -337,17 +504,19 @@ def create_run(request: CreateRunRequest) -> dict:
         for step in requested_steps
     ]
     config_json = json.dumps(run_config, indent=2, sort_keys=True)
-    command = " && ".join(
-        f"{sys.executable} {step.script_name} --config <step_config>"
-        for step in requested_steps
-    )
+    command = " && ".join(format_command(build_step_command(step.script_name, "<step_config>")) for step in requested_steps)
     with db_connection() as conn:
+        if queued_run_count(conn) >= MAX_QUEUE_SIZE:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Queue is full. Please wait for existing queued jobs to start. Limit: {MAX_QUEUE_SIZE}.",
+            )
         cursor = conn.execute(
             """
             INSERT INTO runs (
                 script_name, command, status, output_path, config_json, created_at, updated_at
             )
-            VALUES (?, ?, 'running', ?, ?, ?, ?)
+            VALUES (?, ?, 'queued', ?, ?, ?, ?)
             """,
             ("pipeline", command, "", config_json, now, now),
         )
@@ -357,23 +526,24 @@ def create_run(request: CreateRunRequest) -> dict:
         conn.execute(
             """
             UPDATE runs
-            SET output_path = ?, config_path = ?, started_at = ?, updated_at = ?
+            SET output_path = ?, stdout_path = ?, stderr_path = ?, config_path = ?, updated_at = ?
             WHERE id = ?
             """,
-            (str(output_path), str(config_path), now, now, run_id),
+            (str(output_path), str(output_path), str(OUTPUT_DIR / f"run_{run_id}.err.log"), str(config_path), now, run_id),
         )
         for position, step in enumerate(requested_steps, start=1):
             step_config_json = json.dumps(step.config, indent=2, sort_keys=True)
             step_output_path = OUTPUT_DIR / f"run_{run_id}_step_{position}.log"
+            step_error_path = OUTPUT_DIR / f"run_{run_id}_step_{position}.err.log"
             step_config_path = CONFIG_DIR / f"run_{run_id}_step_{position}.json"
-            step_command = f"{sys.executable} {step.script_name} --config {step_config_path}"
+            step_command = format_command(build_step_command(step.script_name, step_config_path))
             conn.execute(
                 """
                 INSERT INTO run_steps (
-                    run_id, position, script_name, command, status, output_path,
+                    run_id, position, script_name, command, status, output_path, stdout_path, stderr_path,
                     config_path, config_json, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -381,6 +551,8 @@ def create_run(request: CreateRunRequest) -> dict:
                     step.script_name,
                     step_command,
                     str(step_output_path),
+                    str(step_output_path),
+                    str(step_error_path),
                     str(step_config_path),
                     step_config_json,
                     now,
@@ -391,13 +563,6 @@ def create_run(request: CreateRunRequest) -> dict:
 
     config_path.write_text(config_json)
 
-    thread = threading.Thread(
-        target=execute_run_steps,
-        args=(run_id,),
-        daemon=True,
-    )
-    thread.start()
-
     with db_connection() as conn:
         row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
 
@@ -407,7 +572,6 @@ def create_run(request: CreateRunRequest) -> dict:
 @app.get("/runs")
 def list_runs() -> list[dict]:
     init_db()
-    refresh_running_runs()
     with db_connection() as conn:
         rows = conn.execute("SELECT * FROM runs ORDER BY created_at DESC").fetchall()
     return [row_to_run(row) for row in rows]
@@ -416,7 +580,6 @@ def list_runs() -> list[dict]:
 @app.get("/runs/{run_id}")
 def get_run(run_id: int) -> dict:
     init_db()
-    refresh_running_runs()
     with db_connection() as conn:
         row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
     if row is None:
@@ -427,7 +590,6 @@ def get_run(run_id: int) -> dict:
 @app.post("/runs/{run_id}/refresh")
 def refresh_run(run_id: int) -> dict:
     init_db()
-    refresh_running_runs()
     return get_run(run_id)
 
 
@@ -439,6 +601,26 @@ def terminate_run(run_id: int) -> dict:
     if row is None:
         raise HTTPException(status_code=404, detail="Run not found")
     if row["status"] != "running" or row["pid"] is None:
+        if row["status"] == "queued":
+            now = utc_now()
+            with db_connection() as conn:
+                conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = 'cancelled', finished_at = ?, updated_at = ?
+                    WHERE id = ? AND status = 'queued'
+                    """,
+                    (now, now, run_id),
+                )
+                conn.execute(
+                    """
+                    UPDATE run_steps
+                    SET status = 'cancelled', finished_at = ?, updated_at = ?
+                    WHERE run_id = ? AND status = 'queued'
+                    """,
+                    (now, now, run_id),
+                )
+                row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return row_to_run(row)
 
     try:
@@ -451,7 +633,7 @@ def terminate_run(run_id: int) -> dict:
         conn.execute(
             """
             UPDATE runs
-            SET status = 'terminated', finished_at = ?, updated_at = ?
+            SET status = 'cancelled', finished_at = ?, updated_at = ?
             WHERE id = ?
             """,
             (now, now, run_id),
@@ -459,8 +641,8 @@ def terminate_run(run_id: int) -> dict:
         conn.execute(
             """
             UPDATE run_steps
-            SET status = 'terminated', finished_at = ?, updated_at = ?
-            WHERE run_id = ? AND status IN ('pending', 'running')
+            SET status = 'cancelled', finished_at = ?, updated_at = ?
+            WHERE run_id = ? AND status IN ('queued', 'running')
             """,
             (now, now, run_id),
         )
